@@ -1,42 +1,54 @@
-ARG BASE_IMAGE_VERSION="v3.6.0"
+ARG BASE_IMAGE_VERSION="v3.14.0"
 
-FROM darthsim/imgproxy-base:${BASE_IMAGE_VERSION}
+FROM ghcr.io/imgproxy/imgproxy-base:${BASE_IMAGE_VERSION} AS build
 
-ARG BUILDPLATFORM
-ARG TARGETPLATFORM
+ENV CGO_ENABLED=1
 
 COPY . .
-RUN docker/build.sh
+RUN bash -c 'go build -v -ldflags "-s -w" -o /opt/imgproxy/bin/imgproxy'
+
+# Remove unnecessary files
+RUN rm -rf /opt/imgproxy/lib/pkgconfig /opt/imgproxy/lib/cmake
+
+# ==================================================================================================
+# AWS Lambda adapter
+
+FROM public.ecr.aws/awsguru/aws-lambda-adapter:0.8.4 AS lambda-adapter
 
 # ==================================================================================================
 # Final image
 
-FROM debian:bullseye-slim
+FROM public.ecr.aws/ubuntu/ubuntu:noble
 LABEL maintainer=""
 
 RUN apt-get update \
   && apt-get upgrade -y \
-  && apt-get install -y --no-install-recommends \
+  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \
-    libsm6 \
-    liblzma5 \
-    libzstd1 \
-    libpcre3 \
+    libstdc++6 \
     fontconfig-config \
+    fonts-dejavu-core \
     media-types \
     libjemalloc2 \
     libtcmalloc-minimal4 \
   && ln -s /usr/lib/$(uname -m)-linux-gnu/libjemalloc.so.2 /usr/local/lib/libjemalloc.so \
   && ln -s /usr/lib/$(uname -m)-linux-gnu/libtcmalloc_minimal.so.4 /usr/local/lib/libtcmalloc_minimal.so \
-  && rm -rf /var/lib/apt/lists/*
+  && rm -rf /var/lib/apt/lists/* \
+  && rm -rf /etc/fonts/conf.d/10-sub-pixel-rgb.conf /etc/fonts/conf.d/11-lcdfilter-default.conf
 
-COPY --from=0 /usr/local/bin/imgproxy /usr/local/bin/
-COPY --from=0 /usr/local/lib /usr/local/lib
+COPY --from=build /opt/imgproxy/bin/imgproxy /opt/imgproxy/bin/
+COPY --from=build /opt/imgproxy/lib /opt/imgproxy/lib
+RUN ln -s /opt/imgproxy/bin/imgproxy /usr/local/bin/imgproxy
 
 COPY docker/entrypoint.sh /usr/local/bin/
 
-COPY NOTICE /usr/local/share/doc/imgproxy/
+COPY docker/imgproxy-build-package /usr/local/bin/
+
+# AWS Lambda adapter
+COPY --from=lambda-adapter /lambda-adapter /opt/extensions/lambda-adapter
+
+COPY NOTICE /opt/imgproxy/share/doc/
 
 ENV IMGPROXY_MAX_ANIMATION_FRAMES=42
 ENV IMGPROXY_USER_AGENT="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.114 Safari/537.36"
@@ -49,8 +61,14 @@ ENV IMGPROXY_ALLOWED_SOURCES="https://,http://*"
 
 ENV VIPS_WARNING=0
 ENV MALLOC_ARENA_MAX=2
-ENV LD_LIBRARY_PATH /usr/local/lib
-ENV IMGPROXY_MALLOC malloc
+ENV FONTCONFIG_PATH="/etc/fonts"
+ENV IMGPROXY_MALLOC="malloc"
+ENV AWS_LWA_READINESS_CHECK_PATH="/health"
+ENV AWS_LWA_INVOKE_MODE="response_stream"
+ENV AWS_LWA_ASYNC_INIT="true"
+
+# Disable SVE on ARM64. SVE is slower than NEON on Amazon Graviton 3
+ENV VIPS_VECTOR=167772160
 
 RUN groupadd -r imgproxy \
   && useradd -r -u 999 -g imgproxy imgproxy \
